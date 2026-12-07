@@ -35,6 +35,7 @@ import (
 	modconfig "github.com/foxcpp/maddy/framework/config/module"
 	"github.com/foxcpp/maddy/framework/config/tls"
 	"github.com/foxcpp/maddy/framework/container"
+	"github.com/foxcpp/maddy/framework/dns"
 	"github.com/foxcpp/maddy/framework/hooks"
 	"github.com/foxcpp/maddy/framework/log"
 	"github.com/foxcpp/maddy/framework/module/modules"
@@ -87,18 +88,21 @@ var (
 	enableDebugFlags = false
 )
 
-func BuildInfo() string {
+func GetVersion() string {
 	version := Version
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "(devel)" {
 		version = strings.TrimPrefix(info.Main.Version, "v")
 	}
+	return version
+}
 
+func BuildInfo() string {
 	return fmt.Sprintf(`%s %s/%s %s
 
 default config: %s
 default state_dir: %s
 default runtime_dir: %s`,
-		version, runtime.GOOS, runtime.GOARCH, runtime.Version(),
+		GetVersion(), runtime.GOOS, runtime.GOARCH, runtime.Version(),
 		filepath.Join(ConfigDirectory, "maddy.conf"),
 		DefaultStateDirectory,
 		DefaultRuntimeDirectory)
@@ -182,7 +186,7 @@ func init() {
 // logging initialization, directives setup, configuration reading. After all that, it
 // calls moduleMain to initialize and run modules.
 func Run(c *cli.Context) error {
-	certmagic.UserAgent = "maddy/" + Version
+	certmagic.UserAgent = "maddy/" + GetVersion()
 
 	if c.NArg() != 0 {
 		return cli.Exit(fmt.Sprintln("usage:", os.Args[0], "[options]"), 2)
@@ -360,6 +364,15 @@ func ReadConfig(path string) ([]config.Node, error) {
 	return parser.Read(f, path)
 }
 
+// InitExtResolver initializes the shared DNSSEC resolver when available.
+func InitExtResolver(c *container.C) {
+	var err error
+	c.ExtResolver, err = dns.NewExtResolver(dns.WithLogger(c.DefaultLogger.Sublogger("dns")))
+	if err != nil {
+		c.DefaultLogger.Error("cannot initialize DNSSEC-aware resolver", err)
+	}
+}
+
 func moduleConfigure(configPath string) (*container.C, error) {
 	c := container.New()
 	container.Global = c
@@ -382,6 +395,7 @@ func moduleConfigure(configPath string) (*container.C, error) {
 	if err := InitDirs(c); err != nil {
 		return nil, err
 	}
+	InitExtResolver(c)
 
 	err = RegisterModules(c, globals, modBlocks)
 	if err != nil {
@@ -426,14 +440,20 @@ func moduleMain(configPath string) error {
 
 	c.DefaultLogger.Msg("configuration loaded")
 
+	// Attach signal handler BEFORE logging "server started" to properly
+	// synchronize integration tests startup. Also do that before moduleStart
+	// to ensure clean shutdown in case signal arrives during moduleStart.
+	sig := listenSignals()
+
 	if err := moduleStart(c); err != nil {
 		return err
 	}
-	c.DefaultLogger.Msg("server started", "version", Version)
+
+	c.DefaultLogger.Msg("server started", "version", GetVersion())
 
 	systemdStatus(SDReady, "Configuration running.")
 	asyncStopWg := sync.WaitGroup{} // Some containers might still be waiting on moduleStop
-	for handleSignals() {
+	for handleSignals(sig) {
 		hooks.RunHooks(hooks.EventReload)
 
 		c = moduleReload(c, configPath, &asyncStopWg)
@@ -500,7 +520,7 @@ func moduleReload(oldContainer *container.C, configPath string, asyncStopWg *syn
 		return oldContainer
 	}
 
-	newContainer.DefaultLogger.Msg("new server started", "version", Version)
+	newContainer.DefaultLogger.Msg("new server started", "version", GetVersion())
 
 	systemdStatus(SDReloading, "New configuration running. Waiting for old connections and transactions to finish...")
 
